@@ -78,12 +78,20 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: ${{ inputs.project }}/package-lock.json
-      - name: Install
+      - name: Install system libs and npm packages
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libnss3 libdbus-1-3 libatk1.0-0 libgbm1 libxrandr2 libxkbcommon0 libxfixes3 libxcomposite1 libxdamage1 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libcups2 >/dev/null
           npm ci --no-audit --no-fund
-          npx remotion browser ensure
+      - name: Cache Remotion Chromium
+        id: remotion-browser
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ inputs.project }}/node_modules/.remotion
+          key: remotion-browser-${{ runner.os }}-${{ hashFiles(format('{0}/package-lock.json', inputs.project)) }}
+      - name: Ensure Remotion browser
+        if: steps.remotion-browser.outputs.cache-hit != 'true'
+        run: npx remotion browser ensure
       - name: Render chunk ${{ matrix.i }} (${{ matrix.range }})
         env:
           COMP: ${{ inputs.composition }}
@@ -129,7 +137,10 @@ jobs:
           path: parts
           merge-multiple: true
       - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          fi
       - name: Join
         env:
           RENDER_KEY: ${{ secrets.RENDER_KEY }}
