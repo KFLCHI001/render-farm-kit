@@ -776,58 +776,99 @@ class Server:
         t0 = time.time()
         last_print = 0.0
         last_node = None
-        while True:
-            if time.time() - t0 > timeout:
-                self.interrupt()
-                raise TimeoutError(f"job did not finish within {timeout:.0f}s")
-            done = False
+        saw_done = False
+        consec_history_err = 0
+        # Force one initial /history check in case the prompt finished before /ws connected.
+        last_history_check = 0.0
+        initial_probe_done = False
+        try:
+            while True:
+                if time.time() - t0 > timeout:
+                    self.interrupt()
+                    raise TimeoutError(f"job did not finish within {timeout:.0f}s")
+                check_history = saw_done or not initial_probe_done
+                if ws is not None and not saw_done and initial_probe_done:
+                    try:
+                        msg = ws.recv()
+                    except Exception as e:
+                        if e.__class__.__name__ == "WebSocketTimeoutException":
+                            msg = None
+                            check_history = True
+                        else:
+                            print(f"[run] websocket dropped ({e.__class__.__name__}), polling /history", flush=True)
+                            try:
+                                ws.close()
+                            except Exception:
+                                pass
+                            ws = None
+                            msg = None
+                            check_history = True
+                    if isinstance(msg, str):
+                        m = json.loads(msg)
+                        d = m.get("data", {})
+                        if m.get("type") == "status":
+                            rem = (d.get("status") or {}).get("exec_info", {}).get("queue_remaining")
+                            if rem == 0:
+                                check_history = True
+                        elif d.get("prompt_id") not in (None, pid):
+                            if time.time() - last_history_check >= 15.0:
+                                check_history = True
+                            else:
+                                continue
+                        elif m["type"] == "executing":
+                            if d.get("node") is None:
+                                saw_done = True
+                            elif d["node"] != last_node:
+                                last_node = d["node"]
+                                title = api.get(d["node"].split("/")[0], {}).get("_meta", {}).get("title", "?")
+                                print(f"[run] {time.time() - t0:6.0f}s  node {d['node']} {title}", flush=True)
+                        elif m["type"] == "progress" and time.time() - last_print > 15:
+                            last_print = time.time()
+                            print(f"[run] {time.time() - t0:6.0f}s  step {d.get('value')}/{d.get('max')}", flush=True)
+                        elif m["type"] == "execution_error":
+                            raise RuntimeError(
+                                f"execution failed in node {d.get('node_id')} ({d.get('node_type')}): "
+                                f"{d.get('exception_type')}: {d.get('exception_message')}\n{''.join(d.get('traceback') or [])[-1500:]}"
+                            )
+                        elif m["type"] == "execution_interrupted":
+                            raise RuntimeError("execution was interrupted")
+                        elif m["type"] == "execution_success":
+                            saw_done = True
+                    if time.time() - last_history_check >= 15.0:
+                        check_history = True
+                elif ws is None:
+                    if initial_probe_done:
+                        time.sleep(3)
+                    check_history = True
+                initial_probe_done = True
+                if not (saw_done or check_history):
+                    continue
+                try:
+                    last_history_check = time.time()
+                    h = self.history(pid)
+                    consec_history_err = 0
+                except Exception as e:
+                    consec_history_err += 1
+                    backoff = min(15.0, float(2 ** min(consec_history_err - 1, 4)))
+                    print(f"[run] /history/{pid} transient error ({e.__class__.__name__}: {e}); retrying in {backoff:.0f}s", flush=True)
+                    time.sleep(backoff)
+                    continue
+                if h and h.get("status", {}).get("status_str") == "error":
+                    msgs = h["status"].get("messages") or []
+                    if any(isinstance(x, list) and x and x[0] == "execution_interrupted" for x in msgs):
+                        raise RuntimeError("execution was interrupted")
+                    raise RuntimeError(f"execution failed: {json.dumps(msgs[-3:])[:1500]}")
+                if saw_done or (h and h.get("status", {}).get("completed")):
+                    if h is None:
+                        time.sleep(1)
+                        continue
+                    return h
+        finally:
             if ws is not None:
                 try:
-                    msg = ws.recv()
-                except Exception as e:
-                    if e.__class__.__name__ == "WebSocketTimeoutException":
-                        msg = None
-                    else:
-                        print(f"[run] websocket dropped ({e.__class__.__name__}), polling /history", flush=True)
-                        ws = None
-                        msg = None
-                if isinstance(msg, str):
-                    m = json.loads(msg)
-                    d = m.get("data", {})
-                    if d.get("prompt_id") not in (None, pid):
-                        continue
-                    if m["type"] == "executing":
-                        if d.get("node") is None:
-                            done = True
-                        elif d["node"] != last_node:
-                            last_node = d["node"]
-                            title = api.get(d["node"].split("/")[0], {}).get("_meta", {}).get("title", "?")
-                            print(f"[run] {time.time() - t0:6.0f}s  node {d['node']} {title}", flush=True)
-                    elif m["type"] == "progress" and time.time() - last_print > 15:
-                        last_print = time.time()
-                        print(f"[run] {time.time() - t0:6.0f}s  step {d.get('value')}/{d.get('max')}", flush=True)
-                    elif m["type"] == "execution_error":
-                        raise RuntimeError(
-                            f"execution failed in node {d.get('node_id')} ({d.get('node_type')}): "
-                            f"{d.get('exception_type')}: {d.get('exception_message')}\n{''.join(d.get('traceback') or [])[-1500:]}"
-                        )
-                    elif m["type"] == "execution_interrupted":
-                        raise RuntimeError("execution was interrupted")
-                    elif m["type"] == "execution_success":
-                        done = True
-            else:
-                time.sleep(3)
-            h = self.history(pid)
-            if h and h.get("status", {}).get("status_str") == "error":
-                raise RuntimeError(f"execution failed: {json.dumps(h['status'].get('messages', [])[-3:])[:1500]}")
-            if done or (h and h.get("status", {}).get("completed")):
-                if h is None:
-                    time.sleep(1)
-                    h = self.history(pid)
-                if h is not None:
-                    if ws is not None:
-                        ws.close()
-                    return h
+                    ws.close()
+                except Exception:
+                    pass
 
     def download(self, item: dict, dest: Path) -> Path:
         params = {"filename": item["filename"], "subfolder": item.get("subfolder", ""), "type": item.get("type", "output")}
